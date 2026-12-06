@@ -4,7 +4,7 @@
 
 **MusicPlus**, kendi sunucunuzda barındırabileceğiniz (self-hosted), açık kaynaklı bir Spotify dinleme geçmişi, kişisel müzik istatistikleri, keşif ve oynatma uygulamasıdır. Tek kullanıcıyla veya birden fazla kullanıcıyla çalışacak şekilde tasarlanmıştır.
 
-**Sürüm:** `v1.0.0` · **Lisans:** `AGPL-3.0-only` · **Depo:** [github.com/BatuhanGns/MusicPlus](https://github.com/BatuhanGns/MusicPlus)
+**Sürüm:** `v1.0.0` · **Lisans:** `AGPL-3.0-only`
 
 ## MusicPlus Nedir?
 
