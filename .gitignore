@@ -1,0 +1,13 @@
+node_modules/
+.env
+.env.*
+!.env.example
+*.log
+*.mp3
+*.pem
+*.key
+*service-account*.json
+credentials*.json
+.DS_Store
+coverage/
+dist/
