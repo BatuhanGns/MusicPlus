@@ -1,0 +1,28 @@
+{
+ "name": "musicplus",
+ "version": "1.0.0",
+ "main": "server.js",
+ "scripts": {
+  "start": "node server.js"
+ },
+ "engines": {
+  "node": ">=18"
+ },
+ "dependencies": {
+  "cookie-session": "^2.1.0",
+  "dotenv": "^16.4.5",
+  "express": "^4.19.2",
+  "googleapis": "^144.0.0",
+  "web-push": "^3.6.7"
+ },
+ "description": "Open-source, self-hosted Spotify listening analytics, discovery, playback & playlist manager",
+ "license": "AGPL-3.0-only",
+ "repository": {
+  "type": "git",
+  "url": "git+https://github.com/BatuhanGns/MusicPlus.git"
+ },
+ "homepage": "https://github.com/BatuhanGns/MusicPlus#readme",
+ "bugs": {
+  "url": "https://github.com/BatuhanGns/MusicPlus/issues"
+ }
+}
