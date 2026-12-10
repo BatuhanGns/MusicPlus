@@ -1,6 +1,7 @@
 require('dotenv').config();
 const fs=require('fs'),path=require('path'),crypto=require('crypto'),express=require('express'),session=require('cookie-session'),{google}=require('googleapis');
-const PKG=require('./package.json'),APP_VERSION=String(PKG.version||'1.0.0').replace(/^v/,''),APP_LICENSE=String(PKG.license||'AGPL-3.0-only'),APP_REPO=typeof PKG.repository==='string'?PKG.repository:(PKG.repository?.url||'').replace(/^git\+|\.git$/g,'');
+const AchievementsEngine=require('./public/achievements.js');
+const PKG=require('./package.json'),APP_VERSION=String(PKG.version||'1.1.0').replace(/^v/,''),APP_LICENSE=String(PKG.license||'AGPL-3.0-only'),APP_REPO=typeof PKG.repository==='string'?PKG.repository:(PKG.repository?.url||'').replace(/^git\+|\.git$/g,'');
 let webpush=null;try{webpush=require('web-push')}catch{console.warn('web-push kurulu degil: bildirimler kapali (npm install calistir)')}
 const E=process.env,PORT=Number(E.PORT)||3000,MODE=String(E.Mode||'').trim().toLowerCase()==='development'?'development':'auto',BASE=MODE==='development'?(E.DEV_BASE_URL||`http://localhost:${PORT}`):(E.RENDER_EXTERNAL_URL||E.BASE_URL||''),TZ=E.TZ||'Europe/Istanbul';
 const requestBase=req=>{if(MODE==='development')return BASE;const b=String(E.BASE_URL||'').trim().replace(/\/+$/,'');return b||`${req.protocol}://${req.get('host')}`};
@@ -32,7 +33,8 @@ const sheetsUnavailableErr=()=>{const e=new Error('Google Sheets yapılandırıl
 const HD=['played_at','track_id','track_name','artist_ids','artist_names','duration_ms'],SH=['year','track_id','track_name','artist_ids','artist_names','plays','total_ms'];
 const HEAD={Secrets:['user_id','name','spotify_id','refresh_token','last_sync_ms'],NewListening:['user_id','played_at','track_id','track_name','artist_names','duration_ms'],
  Playlists:['user_id','playlist_id','name','tracks','updated'],
- Settings:['user_id','json','updated'],PushSubs:['user_id','endpoint','p256dh','auth','created','device'],NotifLog:['user_id','key','sent_at'],Config:['key','value']};
+ Settings:['user_id','json','updated'],PushSubs:['user_id','endpoint','p256dh','auth','created','device'],NotifLog:['user_id','key','sent_at'],Config:['key','value'],
+ Achievements:['userId','achievementId','achievementCategory','targetValue','currentValue','unlocked','unlockedAt','updatedAt']};
 const CORE=Object.keys(HEAD);
 const header=n=>/_Detailed$/.test(n)?HD:/_Summary$/.test(n)?SH:HEAD[n];
 // Retry on 429/5xx. When idem=false (append), retry only on 429 to avoid duplicates
@@ -168,13 +170,15 @@ async function currentlyPlaying(u){
 /* ---------- Playback (Web API + Web Playback SDK) ---------- */
 // Normalize /me/player responses to unify SDK and Connect devices;
 // never expose tokens outside the server.
-const playerCache=new Map(),devicesCache=new Map(),playlistCache=new Map(),playlistTracksCache=new Map(),playlistIdSetCache=new Map(),playlistAddInflight=new Map();
+const playerCache=new Map(),devicesCache=new Map(),queueCache=new Map(),playlistCache=new Map(),playlistTracksCache=new Map(),playlistIdSetCache=new Map(),playlistAddInflight=new Map();
 function normItem(it,type){
  if(!it)return null;const isEpisode=type==='episode'||it.type==='episode';
  const imgs=(isEpisode?(it.images||it.show?.images||[]):(it.album?.images||[])).filter(x=>x?.url&&/^https:\/\//i.test(x.url)).map(x=>({url:x.url,width:Number(x.width)||0,height:Number(x.height)||0}));
  return{id:it.id||'',uri:it.uri||'',isEpisode,name:it.name||'Bilinmeyen parça',
   artists:isEpisode?(it.show?.name||'Podcast'):(it.artists||[]).map(a=>a.name).filter(Boolean).join(', '),
+  artistList:isEpisode?[]:(it.artists||[]).map(a=>({id:a.id||'',name:a.name||''})).filter(a=>a.name),
   album:isEpisode?(it.show?.name||''):((it.album&&it.album.name)||''),
+  albumId:isEpisode?'':(it.album?.id||''),
   image:imgs[0]?.url||'',images:imgs,
   duration_ms:Number(it.duration_ms)||0,url:it.external_urls?.spotify||''}}
 async function playerSnapshot(u){
@@ -191,6 +195,13 @@ async function playerDevices(u,force=false){
  const c=devicesCache.get(u.id);if(!force&&c&&Date.now()-c.t<5000)return c.v;
  const d=await sp(u,'/me/player/devices'),v=(d.devices||[]).map(x=>({id:x.id||'',name:x.name||'Spotify cihazı',type:x.type||'',is_active:!!x.is_active,is_restricted:!!x.is_restricted,volume_percent:Number.isFinite(x.volume_percent)?x.volume_percent:null}));
  devicesCache.set(u.id,{t:Date.now(),v});return v}
+async function playerQueue(u,force=false){
+ const c=queueCache.get(u.id);if(!force&&c&&Date.now()-c.t<2000)return c.v;
+ const j=await sp(u,'/me/player/queue');
+ const cur=normItem(j?.currently_playing,j?.currently_playing?.type);
+ const queue=(Array.isArray(j?.queue)?j.queue:[]).slice(0,50).map(it=>normItem(it,it?.type)).filter(Boolean);
+ const v={currently_playing:cur,queue,checked_at:Date.now()};
+ queueCache.set(u.id,{t:Date.now(),v});if(queueCache.size>200)queueCache.delete(queueCache.keys().next().value);return v}
 function playerErr(s,e){
  const body=String(e.spotifyBody||''),scope=/insufficient.client.scope|scope/i.test(body),premium=/premium/i.test(body);
  if(e.status===401)return s.status(401).json({error:'Spotify oturumunun süresi doldu. Yeniden bağlan.',reauthorize:true});
@@ -238,18 +249,18 @@ async function rollover(u){
  if(stale||now().m.endsWith('-01')){const x=await read(sn,true),keep=x.filter(r=>+r[0]>=Y-KEEP);if(keep.length<x.length)await write(sn,keep)}}
 const syncAll=()=>lock(async()=>{const log=[];
  try{const us=await users();
-  for(const u of us){try{log.push([u.name,await syncUser(u)]);await rollover(u);diag.okAt=Date.now()}catch(e){noteErr(u.name,e);log.push([u.name,e.message])}}
+  for(const u of us){try{const added=await syncUser(u);log.push([u.name,added]);await rollover(u);await syncAchievementsForUser(u,{notify:added>0}).catch(e=>noteErr('basarim',e));diag.okAt=Date.now()}catch(e){noteErr(u.name,e);log.push([u.name,e.message])}}
   const cut=Date.now()-72*36e5,nl=await read('NewListening'),f=nl.filter(r=>+new Date(r[1])>cut);if(f.length<nl.length)await write('NewListening',f)}catch(e){noteErr('genel',e);log.push(['hata',e.message])}
  await notifyTick().catch(e=>noteErr('bildirim',e));
  return log});
 // Write Spotify -> Sheets first; browser fetches incremental rows via /api/data
 const syncMe=id=>lock(async()=>{const us=await users(),u=us.find(x=>x.id===id);if(!u)throw new Error('kullanıcı yok');
- try{const n=await syncUser(u);await rollover(u);diag.okAt=Date.now();return n}catch(e){noteErr(u.name,e);throw e}});
+ try{const n=await syncUser(u);await rollover(u);await syncAchievementsForUser(u,{notify:n>0}).catch(e=>noteErr('basarim',e));diag.okAt=Date.now();return n}catch(e){noteErr(u.name,e);throw e}});
 
 /* ---------- Settings + Web Push Notifications ---------- */
-const DEF={subRemind:false,subRenewalDate:'',period:'week',weekStart:1},PERIODS=['today','week','month','year','all'];
+const DEF={subRemind:false,subRenewalDate:'',achNotify:false,period:'week',weekStart:1},PERIODS=['today','week','month','year','all'];
 const isIsoDate=s=>{if(!/^\d{4}-\d{2}-\d{2}$/.test(s))return false;const d=new Date(s+'T00:00:00Z');return Number.isFinite(d.getTime())&&d.toISOString().slice(0,10)===s};
-const clean=o=>{const r={};if(typeof o.subRemind==='boolean')r.subRemind=o.subRemind;
+const clean=o=>{const r={};if(typeof o.subRemind==='boolean')r.subRemind=o.subRemind;if(typeof o.achNotify==='boolean')r.achNotify=o.achNotify;
  if(typeof o.subRenewalDate==='string'){const d=o.subRenewalDate.trim();if(d===''||isIsoDate(d))r.subRenewalDate=d}
  if(PERIODS.includes(o.period))r.period=o.period;if(o.weekStart===0||o.weekStart===1)r.weekStart=o.weekStart;return r};
 async function prefsOf(id){const r=(await read('Settings')).find(x=>x[0]===id);let j={};try{j=JSON.parse(r?.[1]||'{}')}catch{}return{...DEF,...clean(j)}}
@@ -283,6 +294,77 @@ async function notifyTick(){
   const result=await pushTo(u.id,msg);
   if(result.sent){log.add(u.id+'|'+key);await append('NotifLog',[[u.id,key,new Date().toISOString()]])}
  }
+}
+
+/* ---------- Achievements ---------- */
+const achUserKey=u=>String(u.spotify||u.id);
+function parseAchRows(rows,uid,legacyUid=null){
+ const m=new Map();
+ const matchId=raw=>String(raw)===String(uid)||(legacyUid&&String(legacyUid)!==String(uid)&&String(raw)===String(legacyUid));
+ for(const r of rows){
+  if(!matchId(r[0]))continue;
+  const id=String(r[1]||'');if(!id)continue;
+  const prev=m.get(id);
+  const unlocked=r[5]==='true'||r[5]===true||r[5]==='1';
+  const unlockedAt=String(r[6]||'');
+  const curVal=Number(r[4])||0;
+  if(!prev||String(r[0])===String(uid)){
+   m.set(id,{userId:String(uid),achievementId:id,achievementCategory:String(r[2]||''),targetValue:Number(r[3])||0,currentValue:Math.max(curVal,prev?.currentValue||0),unlocked:unlocked||Boolean(prev?.unlocked),unlockedAt:(prev?.unlocked&&prev?.unlockedAt)||unlockedAt,updatedAt:String(r[7]||'')});
+  }
+ }
+ return m;
+}
+async function syncAchievementsForUser(u,opts={}){
+ const key=achUserKey(u),legacyKey=String(u.id);
+ const [detRows,sumRows,achRows]=await Promise.all([read(`User${u.id}_Detailed`),read(`User${u.id}_Summary`),read('Achievements',true)]);
+ const existingMap=parseAchRows(achRows,key,legacyKey);
+ if(Array.isArray(opts.localAchievements)){
+  for(const la of opts.localAchievements){
+   if(!la||!la.id)continue;
+   const prev=existingMap.get(la.id);
+   const unlocked=Boolean(prev?.unlocked||la.unlocked);
+   const unlockedAt=(prev?.unlocked&&prev?.unlockedAt)?prev.unlockedAt:(la.unlocked&&la.unlockedAt?String(la.unlockedAt):'');
+   existingMap.set(la.id,{userId:key,achievementId:la.id,achievementCategory:String(la.cat||prev?.achievementCategory||''),targetValue:Number(la.targetValue)||prev?.targetValue||0,currentValue:Math.max(Number(la.currentValue)||0,prev?.currentValue||0),unlocked,unlockedAt,updatedAt:prev?.updatedAt||''});
+  }
+ }
+ const ev=AchievementsEngine.evaluateAchievements({rows:detRows,summary:sumRows,existingMap,tz:TZ});
+ const nowIso=new Date().toISOString();
+ let changed=existingMap.size!==ev.achievements.length||achRows.some(r=>String(r[0])===legacyKey&&legacyKey!==key);
+ const userRows=ev.achievements.map(a=>{
+  const prev=existingMap.get(a.id);
+  const same=prev&&prev.currentValue===a.currentValue&&prev.unlocked===a.unlocked&&prev.unlockedAt===a.unlockedAt&&prev.targetValue===a.targetValue;
+  if(!same)changed=true;
+  return [key,a.id,a.cat,a.targetValue,a.currentValue,a.unlocked?'true':'false',a.unlockedAt||'',same&&prev?.updatedAt?prev.updatedAt:nowIso];
+ });
+ if(changed){
+  const others=achRows.filter(r=>String(r[0])!==key&&String(r[0])!==legacyKey);
+  await write('Achievements',[...others,...userRows]);
+ }
+ if(opts.notify&&ev.newlyUnlocked.length&&webpush){
+  try{
+   const prefs=await prefsOf(u.id);
+   if(prefs.achNotify){
+    const logRows=await read('NotifLog',true);
+    const sentSet=new Set(logRows.map(r=>r[0]+'|'+r[1]));
+    const toNotify=ev.newlyUnlocked.filter(a=>!sentSet.has(u.id+'|ach:'+a.id));
+    if(toNotify.length){
+     const logAdditions=[];
+     if(toNotify.length<=3){
+      for(const a of toNotify){
+       const res=await pushTo(u.id,{title:'New Achievement Unlocked! 🏆',body:`${a.title}: ${a.notifyText}`,url:'/#stats',tag:'ach-'+a.id});
+       if(res.sent)logAdditions.push([u.id,'ach:'+a.id,new Date().toISOString()]);
+      }
+     }else{
+      const latest=toNotify[toNotify.length-1];
+      const res=await pushTo(u.id,{title:`${toNotify.length} New Achievements Unlocked! 🏆`,body:`${latest.title} +${toNotify.length-1} more.`,url:'/#stats',tag:'ach-batch-'+Date.now()});
+      if(res.sent){const ts=new Date().toISOString();for(const a of toNotify)logAdditions.push([u.id,'ach:'+a.id,ts])}
+     }
+     if(logAdditions.length)await append('NotifLog',logAdditions);
+    }
+   }
+  }catch(e){noteErr('ach-notify',e)}
+ }
+ return ev;
 }
 
 /* ---------- Statistics ---------- */
@@ -411,7 +493,7 @@ app.get('/api/me',need(async(q,s,u,us)=>{
  }
  let prefs={...DEF};
  if(SHEETS_CONFIGURED&&!String(u.id).startsWith('sp:')){try{prefs=await prefsOf(u.id)}catch(e){noteErr('prefs read',e)}}
- s.json({id:u.id,name:u.name,tz:TZ,version:APP_VERSION,license:APP_LICENSE,repo:APP_REPO,years:Array.from({length:KEEP+1},(_,i)=>now().y-i),multiUser:us.length>1,prefs,push:!!webpush,product:prof.product||null,scopes:cache.get(u.id)?.scope||null,
+ s.json({id:u.id,name:u.name,spotifyId:u.spotify,avatar:prof.images?.[0]?.url||'',tz:TZ,version:APP_VERSION,license:APP_LICENSE,repo:APP_REPO,years:Array.from({length:KEEP+1},(_,i)=>now().y-i),multiUser:us.length>1,prefs,push:!!webpush,product:prof.product||null,scopes:cache.get(u.id)?.scope||null,
   sheets:{configured:SHEETS_CONFIGURED,status:sheetsState.status,error:sheetsState.error}});
 }));
 app.get('/api/sheets/status',need(async(q,s)=>{s.json({configured:SHEETS_CONFIGURED,status:sheetsState.status,error:sheetsState.error,lastOk:sheetsState.lastOk,lastErr:sheetsState.lastErr})}));
@@ -447,6 +529,7 @@ app.get('/api/playing',need(async(q,s,u)=>{try{s.set('Cache-Control','no-store')
 app.get('/api/player/token',need(async(q,s,u)=>{s.set('Cache-Control','no-store');try{s.json({access_token:await at(u)})}catch(e){playerErr(s,e)}}));
 app.get('/api/player',need(async(q,s,u)=>{s.set('Cache-Control','no-store');try{s.json(await playerSnapshot(u))}catch(e){playerErr(s,e)}}));
 app.get('/api/player/devices',need(async(q,s,u)=>{s.set('Cache-Control','no-store');try{s.json({devices:await playerDevices(u,q.query.refresh==='1')})}catch(e){playerErr(s,e)}}));
+app.get('/api/player/queue',need(async(q,s,u)=>{s.set('Cache-Control','no-store');try{s.json(await playerQueue(u,q.query.refresh==='1'))}catch(e){playerErr(s,e)}}));
 app.post('/api/player/command',need(async(q,s,u)=>{
  const b=q.body||{},action=String(b.action||''),deviceId=b.device_id?String(b.device_id):'';
  const elapsed=Date.now()-(playerCommandAt.get(u.id)||0);if(elapsed<PLAYER_COMMAND_GAP)return s.status(429).json({error:'Biraz bekle, kontrol hazır oluyor.',retryAfter:1});
@@ -473,7 +556,7 @@ app.post('/api/player/command',need(async(q,s,u)=>{
    await sp(u,'/me/player/repeat?state='+encodeURIComponent(state)+dq,{method:'PUT'});
   }
   else return s.status(400).json({error:'Geçersiz oynatma komutu.'});
-  playerCache.delete(u.id);devicesCache.delete(u.id);s.set('Cache-Control','no-store');s.json({ok:true,action});
+  playerCache.delete(u.id);devicesCache.delete(u.id);queueCache.delete(u.id);s.set('Cache-Control','no-store');s.json({ok:true,action});
  }catch(e){playerErr(s,e)}
 }));
 /* Spotify Library / Follow: /me/library and /me/library/contains endpoints (URI-based, max 40 URIs/req). */
@@ -545,67 +628,287 @@ app.get('/api/library/tracks',need(async(q,s,u)=>{
   s.json({items,total,limit,offset:curOffset,nextOffset:hasMore?curOffset+limit:null,hasMore});
  }catch(e){spotifyLibraryErr(s,e,'Beğenilen şarkılar listeleme')}
 }));
-const artistTopTracksCache=new Map();
+/* Controlled Spotify request queue + deduplication + TTL cache */
+const trackMetaCache=new Map(),artistMetaCache=new Map(),artistTopTracksCache=new Map(),artistDetailCache=new Map(),albumDetailCache=new Map();
+const inflightTrack=new Map(),inflightArtist=new Map(),inflightArtistTracks=new Map(),inflightArtistDetail=new Map(),inflightAlbumDetail=new Map();
+const spMetaQueue=(()=>{let active=0;const q=[];const pump=()=>{while(active<3&&q.length){const job=q.shift();active++;job().finally(()=>{active--;pump()})}};return fn=>new Promise((ok,no)=>{q.push(()=>fn().then(ok,no));pump()})})();
+async function spWithRetry(u,p,o={},maxRetries=2){
+ for(let attempt=0;;attempt++){
+  try{return await sp(u,p,o)}
+  catch(e){
+   if(e.status===429&&attempt<maxRetries){
+    const wait=Math.min(30,Math.max(1,Number(e.retryAfter)||2))*1000;
+    await sleep(wait);continue;
+   }
+   throw e;
+  }
+ }
+}
+function trimMap(m,max){if(m.size<=max)return;for(const k of m.keys()){m.delete(k);if(m.size<=Math.floor(max*0.85))break}}
+function normTrackMeta(t){
+ const images=(t.album?.images||[]).filter(x=>x&&x.url);
+ const image=(images.find(x=>x.width&&x.width<=320)||images[1]||images[0])?.url||'';
+ const bigImage=(images[0]||images[1])?.url||image;
+ return{id:t.id,uri:t.uri||('spotify:track:'+t.id),name:t.name||'',artists:(t.artists||[]).map(a=>a.name).filter(Boolean).join(', '),artistList:(t.artists||[]).map(a=>({id:a.id||'',name:a.name||''})).filter(a=>a.name),album:t.album?.name||'',albumId:t.album?.id||'',release_date:t.album?.release_date||'',duration_ms:Number(t.duration_ms)||0,track_number:Number(t.track_number)||0,image,bigImage,url:t.external_urls?.spotify||'',isEpisode:t.type==='episode',missing:false};
+}
+function normArtistMeta(a){
+ const images=(a.images||[]).filter(x=>x&&x.url);
+ const image=(images.find(x=>x.width&&x.width<=320)||images[1]||images[0])?.url||'';
+ return{id:a.id,name:a.name||'',image,missing:false};
+}
+async function lookupSingleTrack(u,id){
+ const nowMs=Date.now(),cached=trackMetaCache.get(id);
+ if(cached&&cached.exp>nowMs)return cached.val;
+ if(inflightTrack.has(id))return inflightTrack.get(id);
+ const p=spMetaQueue(async()=>{
+  try{
+   const t=await spWithRetry(u,`/tracks/${encodeURIComponent(id)}`);
+   const val=t&&t.id?normTrackMeta(t):{id,missing:true,name:'',artists:'',album:'',image:''};
+   trackMetaCache.set(id,{val,exp:Date.now()+24*36e5});
+   trimMap(trackMetaCache,5000);
+   return val;
+  }catch(e){
+   if(e.status===404){
+    const val={id,missing:true,name:'',artists:'',album:'',image:''};
+    trackMetaCache.set(id,{val,exp:Date.now()+6*36e5});
+    return val;
+   }
+   if(cached)return cached.val;
+   throw e;
+  }
+ }).finally(()=>inflightTrack.delete(id));
+ inflightTrack.set(id,p);
+ return p;
+}
+async function lookupSingleArtist(u,id){
+ const nowMs=Date.now(),cached=artistMetaCache.get(id);
+ if(cached&&cached.exp>nowMs)return cached.val;
+ if(inflightArtist.has(id))return inflightArtist.get(id);
+ const p=spMetaQueue(async()=>{
+  try{
+   const a=await spWithRetry(u,`/artists/${encodeURIComponent(id)}`);
+   const val=a&&a.id?normArtistMeta(a):{id,missing:true,name:'',image:''};
+   artistMetaCache.set(id,{val,exp:Date.now()+24*36e5});
+   trimMap(artistMetaCache,1500);
+   return val;
+  }catch(e){
+   if(e.status===404){
+    const val={id,missing:true,name:'',image:''};
+    artistMetaCache.set(id,{val,exp:Date.now()+6*36e5});
+    return val;
+   }
+   if(cached)return cached.val;
+   throw e;
+  }
+ }).finally(()=>inflightArtist.delete(id));
+ inflightArtist.set(id,p);
+ return p;
+}
+async function fetchArtistDiscoveryTracks(u,aid,artistName=''){
+ const nowMs=Date.now(),cached=artistTopTracksCache.get(aid);
+ if(cached&&cached.exp>nowMs)return cached.tracks;
+ if(inflightArtistTracks.has(aid))return inflightArtistTracks.get(aid);
+ const p=spMetaQueue(async()=>{
+  const out=[],seen=new Set();
+  const pushTrack=(t,alb)=>{
+   if(!t||!isValidSpotifyId(t.id)||t.type==='episode'||seen.has(t.id))return;
+   seen.add(t.id);
+   const imgs=(alb?.images||t.album?.images||[]).filter(x=>x&&x.url);
+   const image=(imgs.find(x=>x.width&&x.width<=320)||imgs[1]||imgs[0])?.url||'';
+   const artists=(t.artists||[]).filter(Boolean);
+   out.push({
+    id:t.id,uri:t.uri||('spotify:track:'+t.id),name:t.name||'',
+    artists:artists.map(a=>a.name).filter(Boolean).join(', '),
+    artistIds:artists.map(a=>a.id).filter(Boolean),
+    artistNames:artists.map(a=>a.name).filter(Boolean),
+    album:alb?.name||t.album?.name||'',albumId:alb?.id||t.album?.id||'',
+    image,duration_ms:Number(t.duration_ms)||0,added_at:'',source:'artist_album'
+   });
+  };
+  try{
+   const albs=await spWithRetry(u,`/artists/${encodeURIComponent(aid)}/albums?include_groups=album,single&limit=5`);
+   const albItems=(Array.isArray(albs?.items)?albs.items:[]).slice(0,3);
+   for(const alb of albItems){
+    if(!alb?.id)continue;
+    const tr=await spWithRetry(u,`/albums/${encodeURIComponent(alb.id)}/tracks?limit=50`).catch(()=>null);
+    for(const t of(Array.isArray(tr?.items)?tr.items:[]))pushTrack(t,alb);
+    if(out.length>=35)break;
+   }
+   if(!out.length&&artistName){
+    const qStr=encodeURIComponent(`artist:"${artistName}"`);
+    const sr=await spWithRetry(u,`/search?q=${qStr}&type=track&limit=10`).catch(()=>null);
+    for(const t of(Array.isArray(sr?.tracks?.items)?sr.tracks.items:[]))pushTrack(t,null);
+   }
+   if(out.length){
+    artistTopTracksCache.set(aid,{tracks:out,exp:Date.now()+12*36e5});
+    trimMap(artistTopTracksCache,500);
+   }
+   return out.length?out:(cached?.tracks||[]);
+  }catch(e){
+   if(cached?.tracks)return cached.tracks;
+   throw e;
+  }
+ }).finally(()=>inflightArtistTracks.delete(aid));
+ inflightArtistTracks.set(aid,p);
+ return p;
+}
 app.post('/api/discovery/artist-tracks',need(async(q,s,u)=>{
  const ids=[...new Set((Array.isArray(q.body?.artistIds)?q.body.artistIds:[]).map(x=>String(x||'').trim()).filter(isValidSpotifyId))].slice(0,5);
+ const nameMap=q.body?.artistNames&&typeof q.body.artistNames==='object'?q.body.artistNames:{};
  if(!ids.length)return s.json({tracks:[]});
- const out=[],seen=new Set(),nowMs=Date.now();
+ const out=[],seen=new Set();
  for(const aid of ids){
-  let list=null;
-  const cached=artistTopTracksCache.get(aid);
-  if(cached&&cached.exp>nowMs){list=cached.tracks}
-  else{
-   try{
-    const d=await sp(u,`/artists/${encodeURIComponent(aid)}/top-tracks?market=from_token`);
-    list=(Array.isArray(d?.tracks)?d.tracks:[]).map(t=>normSavedTrackEntry({track:t,added_at:''})).filter(Boolean);
-    artistTopTracksCache.set(aid,{tracks:list,exp:nowMs+12*36e5});
-    if(artistTopTracksCache.size>500)artistTopTracksCache.delete(artistTopTracksCache.keys().next().value);
-   }catch(e){
-    if(e.status===429)break;
-    list=[];
-   }
+  try{
+   const list=await fetchArtistDiscoveryTracks(u,aid,String(nameMap[aid]||''));
+   for(const t of list){if(!seen.has(t.id)){seen.add(t.id);out.push(t)}}
+  }catch(e){
+   if(e.status===429)break;
   }
-  for(const t of list){if(!seen.has(t.id)){seen.add(t.id);out.push(t)}}
  }
  s.set('Cache-Control','private, max-age=1800');
  s.json({tracks:out});
 }));
-function normTrackMeta(t){
- const images=(t.album?.images||[]).filter(x=>x&&x.url);
- const image=(images.find(x=>x.width&&x.width<=320)||images[1]||images[0])?.url||'';
- return{id:t.id,name:t.name||'',artists:(t.artists||[]).map(a=>a.name).filter(Boolean).join(', '),album:t.album?.name||'',image,missing:false};
-}
-/* Track metadata lookup for missing album art; client caches results in IndexedDB. */
+/* Track & artist metadata lookup with single-item queue/cache; client caches results in IndexedDB. */
 app.post('/api/tracks/lookup',need(async(q,s,u)=>{
  const ids=[...new Set((Array.isArray(q.body?.ids)?q.body.ids:[]).map(x=>String(x||'').trim()).filter(x=>/^[A-Za-z0-9]{10,30}$/.test(x)))].slice(0,50);
  if(!ids.length)return s.json({tracks:[]});
  try{
-  const d=await sp(u,'/tracks?ids='+ids.join(','));
-  const list=Array.isArray(d.tracks)?d.tracks:[];
-  const tracks=ids.map((id,i)=>{const t=list[i]&&list[i].id===id?list[i]:list.find(x=>x&&x.id===id);return t?normTrackMeta(t):{id,missing:true,name:'',artists:'',album:'',image:''}});
+  const tracks=[];
+  for(const id of ids){
+   try{tracks.push(await lookupSingleTrack(u,id))}
+   catch(e){
+    if(e.status===429)throw e;
+    tracks.push({id,missing:true,name:'',artists:'',album:'',image:''});
+   }
+  }
   s.set('Cache-Control','private, max-age=300');s.json({tracks});
  }catch(e){
   if(e.status===429)return s.status(429).json({error:'Spotify istek sınırına ulaşıldı. Kısa bir süre sonra dene.',retryAfter:e.retryAfter||1});
   return playerErr(s,e);
  }
 }));
-function normArtistMeta(a){
- const images=(a.images||[]).filter(x=>x&&x.url);
- const image=(images.find(x=>x.width&&x.width<=320)||images[1]||images[0])?.url||'';
- return{id:a.id,name:a.name||'',image,missing:false};
-}
 app.post('/api/artists/lookup',need(async(q,s,u)=>{
  const ids=[...new Set((Array.isArray(q.body?.ids)?q.body.ids:[]).map(x=>String(x||'').trim()).filter(x=>/^[A-Za-z0-9]{10,30}$/.test(x)))].slice(0,50);
  if(!ids.length)return s.json({artists:[]});
  try{
-  const d=await sp(u,'/artists?ids='+ids.join(','));
-  const list=Array.isArray(d.artists)?d.artists:[];
-  const artists=ids.map((id,i)=>{const a=list[i]&&list[i].id===id?list[i]:list.find(x=>x&&x.id===id);return a?normArtistMeta(a):{id,missing:true,name:'',image:''}});
+  const artists=[];
+  for(const id of ids){
+   try{artists.push(await lookupSingleArtist(u,id))}
+   catch(e){
+    if(e.status===429)throw e;
+    artists.push({id,missing:true,name:'',image:''});
+   }
+  }
   s.set('Cache-Control','private, max-age=300');s.json({artists});
  }catch(e){
   if(e.status===429)return s.status(429).json({error:'Spotify istek sınırına ulaşıldı. Kısa bir süre sonra dene.',retryAfter:e.retryAfter||1});
   return playerErr(s,e);
  }
+}));
+async function fetchArtistDetail(u,aid){
+ const nowMs=Date.now(),cached=artistDetailCache.get(aid);
+ if(cached&&cached.exp>nowMs)return cached.val;
+ if(inflightArtistDetail.has(aid))return inflightArtistDetail.get(aid);
+ const p=(async()=>{
+  const a=await spMetaQueue(()=>spWithRetry(u,`/artists/${encodeURIComponent(aid)}`));
+  if(!a||!a.id)throw Object.assign(new Error('Sanatçı bulunamadı.'),{status:404});
+  const aImgs=(a.images||[]).filter(x=>x&&x.url);
+  const artist={
+   id:a.id,name:a.name||'Bilinmeyen sanatçı',
+   image:(aImgs[0]||aImgs[1])?.url||'',
+   thumb:(aImgs.find(x=>x.width&&x.width<=320)||aImgs[1]||aImgs[0])?.url||'',
+   url:a.external_urls?.spotify||`https://open.spotify.com/artist/${a.id}`,
+   genres:Array.isArray(a.genres)?a.genres.slice(0,4):[],
+   followers:Number.isFinite(Number(a.followers?.total))?Number(a.followers.total):null
+  };
+  const [albsRes,tracks]=await Promise.all([
+   spMetaQueue(()=>spWithRetry(u,`/artists/${encodeURIComponent(aid)}/albums?include_groups=album,single&limit=20`)).catch(()=>null),
+   fetchArtistDiscoveryTracks(u,aid,artist.name).catch(()=>[])
+  ]);
+  const seenAlb=new Set();
+  const albums=(Array.isArray(albsRes?.items)?albsRes.items:[]).filter(alb=>{
+   if(!alb?.id||seenAlb.has(alb.id))return false;
+   seenAlb.add(alb.id);return true;
+  }).map(alb=>{
+   const imgs=(alb.images||[]).filter(x=>x&&x.url);
+   return{
+    id:alb.id,name:alb.name||'Albüm',
+    image:(imgs.find(x=>x.width&&x.width<=320)||imgs[1]||imgs[0])?.url||'',
+    bigImage:(imgs[0]||imgs[1])?.url||'',
+    release_date:alb.release_date||'',
+    total_tracks:Number(alb.total_tracks)||0,
+    album_type:alb.album_type||'album',
+    url:alb.external_urls?.spotify||`https://open.spotify.com/album/${alb.id}`
+   };
+  });
+  const val={artist,albums,tracks:Array.isArray(tracks)?tracks.slice(0,25):[]};
+  artistDetailCache.set(aid,{val,exp:Date.now()+15*60*1000});
+  trimMap(artistDetailCache,300);
+  return val;
+ })().finally(()=>inflightArtistDetail.delete(aid));
+ inflightArtistDetail.set(aid,p);
+ return p;
+}
+async function fetchAlbumDetail(u,albid){
+ const nowMs=Date.now(),cached=albumDetailCache.get(albid);
+ if(cached&&cached.exp>nowMs)return cached.val;
+ if(inflightAlbumDetail.has(albid))return inflightAlbumDetail.get(albid);
+ const p=(async()=>{
+  const alb=await spMetaQueue(()=>spWithRetry(u,`/albums/${encodeURIComponent(albid)}`));
+  if(!alb||!alb.id)throw Object.assign(new Error('Albüm bulunamadı.'),{status:404});
+  const imgs=(alb.images||[]).filter(x=>x&&x.url);
+  const image=(imgs[0]||imgs[1])?.url||'';
+  const thumb=(imgs.find(x=>x.width&&x.width<=320)||imgs[1]||imgs[0])?.url||image;
+  const artistList=(alb.artists||[]).map(a=>({id:a.id||'',name:a.name||''})).filter(a=>a.name);
+  let rawTracks=Array.isArray(alb.tracks?.items)?alb.tracks.items.slice():[];
+  if(alb.tracks?.next&&rawTracks.length<100){
+   const more=await spMetaQueue(()=>spWithRetry(u,`/albums/${encodeURIComponent(albid)}/tracks?limit=50&offset=${rawTracks.length}`)).catch(()=>null);
+   if(Array.isArray(more?.items))rawTracks=rawTracks.concat(more.items);
+  }
+  const tracks=rawTracks.filter(t=>t&&t.id).map((t,idx)=>({
+   id:t.id,uri:t.uri||('spotify:track:'+t.id),name:t.name||'Bilinmeyen parça',
+   track_number:Number(t.track_number)||idx+1,disc_number:Number(t.disc_number)||1,
+   duration_ms:Number(t.duration_ms)||0,
+   artists:(t.artists||[]).map(a=>a.name).filter(Boolean).join(', '),
+   artistList:(t.artists||[]).map(a=>({id:a.id||'',name:a.name||''})).filter(a=>a.name),
+   album:alb.name||'',albumId:alb.id,image:thumb,
+   url:t.external_urls?.spotify||`https://open.spotify.com/track/${t.id}`
+  }));
+  const val={
+   id:alb.id,uri:alb.uri||('spotify:album:'+alb.id),name:alb.name||'Bilinmeyen albüm',
+   image,thumb,release_date:alb.release_date||'',total_tracks:Number(alb.total_tracks)||tracks.length,
+   album_type:alb.album_type||'album',label:alb.label||'',
+   artists:artistList.map(a=>a.name).join(', '),artistList,
+   url:alb.external_urls?.spotify||`https://open.spotify.com/album/${alb.id}`,
+   tracks
+  };
+  albumDetailCache.set(albid,{val,exp:Date.now()+15*60*1000});
+  trimMap(albumDetailCache,300);
+  return val;
+ })().finally(()=>inflightAlbumDetail.delete(albid));
+ inflightAlbumDetail.set(albid,p);
+ return p;
+}
+app.get('/api/artist/:id',need(async(q,s,u)=>{
+ const id=String(q.params.id||'').trim();
+ if(!isValidSpotifyId(id))return s.status(400).json({error:'Geçersiz sanatçı kimliği.'});
+ try{s.set('Cache-Control','private, max-age=300');s.json(await fetchArtistDetail(u,id))}
+ catch(e){if(e.status===429)return s.status(429).json({error:'Spotify istek sınırına ulaşıldı. Kısa bir süre sonra dene.',retryAfter:e.retryAfter||1});playerErr(s,e)}
+}));
+app.get('/api/album/:id',need(async(q,s,u)=>{
+ const id=String(q.params.id||'').trim();
+ if(!isValidSpotifyId(id))return s.status(400).json({error:'Geçersiz albüm kimliği.'});
+ try{s.set('Cache-Control','private, max-age=300');s.json({album:await fetchAlbumDetail(u,id)})}
+ catch(e){if(e.status===429)return s.status(429).json({error:'Spotify istek sınırına ulaşıldı. Kısa bir süre sonra dene.',retryAfter:e.retryAfter||1});playerErr(s,e)}
+}));
+app.get('/api/track/:id',need(async(q,s,u)=>{
+ const id=String(q.params.id||'').trim();
+ if(!isValidSpotifyId(id))return s.status(400).json({error:'Geçersiz şarkı kimliği.'});
+ try{
+  const t=await lookupSingleTrack(u,id);
+  if(!t||t.missing)return s.status(404).json({error:'Şarkı bulunamadı.'});
+  s.set('Cache-Control','private, max-age=300');s.json({track:t});
+ }catch(e){if(e.status===429)return s.status(429).json({error:'Spotify istek sınırına ulaşıldı. Kısa bir süre sonra dene.',retryAfter:e.retryAfter||1});playerErr(s,e)}
 }));
 // Synced lyrics: try direct match first, fall back to LRCLIB search.
 const lyricNorm=v=>String(v||'').normalize('NFKD').replace(/[\u0300-\u036f]/g,'').toLocaleLowerCase('en').replace(/[^a-z0-9]+/g,' ').trim();
@@ -1239,6 +1542,39 @@ app.post('/api/playlists/:id/action',need(async(q,s,u)=>{
   s.set('Cache-Control','no-store');
   s.json({ok:true,count:ts.length});
  }catch(e){spotifyLibraryErr(s,e,'Çalma listesi işlemi')}}));
+
+/* Achievements */
+app.get('/api/achievements',need(async(q,s,u)=>{
+ if(!SHEETS_CONFIGURED||String(u.id).startsWith('sp:'))return s.json({local:true,sheetsStatus:sheetsState.status});
+ try{
+  const key=achUserKey(u),legacyKey=String(u.id);
+  const [detRows,sumRows,achRows]=await Promise.all([read(`User${u.id}_Detailed`),read(`User${u.id}_Summary`),read('Achievements')]);
+  const existingMap=parseAchRows(achRows,key,legacyKey);
+  const ev=AchievementsEngine.evaluateAchievements({rows:detRows,summary:sumRows,existingMap,tz:TZ});
+  s.set('Cache-Control','no-store');
+  s.json(ev);
+ }catch(e){
+  if(e.code==='SHEETS_UNCONFIGURED'||/spreadsheet|sheets|invalid_grant|ENOTFOUND|ECONNRESET|ETIMEDOUT/i.test(String(e.message))){
+   noteSheetsErr(e);return s.json({local:true,sheetsStatus:sheetsState.status,error:sheetsState.error});
+  }
+  throw e;
+ }
+}));
+app.post('/api/achievements/sync',need(async(q,s,u)=>{
+ if(!SHEETS_CONFIGURED||String(u.id).startsWith('sp:'))return s.json({ok:false,local:true,sheetsStatus:sheetsState.status});
+ try{
+  const notify=q.body?.notify!==false;
+  const localAchievements=Array.isArray(q.body?.localAchievements)?q.body.localAchievements:null;
+  const ev=await lock(()=>syncAchievementsForUser(u,{notify,localAchievements}));
+  s.set('Cache-Control','no-store');
+  s.json({ok:true,...ev});
+ }catch(e){
+  if(e.code==='SHEETS_UNCONFIGURED'||/spreadsheet|sheets|invalid_grant|ENOTFOUND|ECONNRESET|ETIMEDOUT/i.test(String(e.message))){
+   noteSheetsErr(e);return s.json({ok:false,local:true,sheetsStatus:sheetsState.status,error:sheetsState.error});
+  }
+  throw e;
+ }
+}));
 
 app.use(express.static('public',{setHeaders:(res,p)=>{if(/sw\.js$/.test(p))res.setHeader('Cache-Control','no-cache')}}));
 app.listen(PORT,async()=>{console.log('MusicPlus :'+PORT);

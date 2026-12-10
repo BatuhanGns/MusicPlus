@@ -4,7 +4,7 @@
 
 **MusicPlus**, kendi sunucunuzda barındırabileceğiniz (self-hosted), açık kaynaklı bir Spotify dinleme geçmişi, kişisel müzik istatistikleri, keşif ve oynatma uygulamasıdır. Tek kullanıcıyla veya birden fazla kullanıcıyla çalışacak şekilde tasarlanmıştır.
 
-**Sürüm:** `v1.0.0` · **Lisans:** `AGPL-3.0-only`
+**Sürüm:** `v1.1.0` · **Lisans:** `AGPL-3.0-only`
 
 ## MusicPlus Nedir?
 
@@ -74,4 +74,4 @@ Tarayıcıda `http://localhost:3000` adresini açın.
 
 Bu proje **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)** ile lisanslanmıştır. Ayrıntılar için [LICENSE](LICENSE) dosyasına bakın.
 
-Sürüm numarası merkezi olarak `package.json` içindeki `version` alanından (`v1.0.0`) yönetilir.
+Sürüm numarası merkezi olarak `package.json` içindeki `version` alanından (`v1.1.0`) yönetilir.

@@ -1,6 +1,6 @@
 /* MusicPlus PWA + Web Push */
-const CACHE='musicplus-shell-v19';
-const PRECACHE=['/','/engine.js','/i18n.js','/locales/en.json','/manifest.json','/logo.png','/favicon.png','/icon-192.png','/icon-512.png','/icon-maskable-512.png','/apple-touch-icon.png','/badge.png','/offline.html'];
+const CACHE='musicplus-shell-v20';
+const PRECACHE=['/','/engine.js','/achievements.js','/i18n.js','/locales/en.json','/manifest.json','/logo.png','/favicon.png','/icon-192.png','/icon-512.png','/icon-maskable-512.png','/apple-touch-icon.png','/badge.png','/offline.html'];
 self.addEventListener('install',event=>event.waitUntil(caches.open(CACHE).then(cache=>cache.addAll(PRECACHE)).then(()=>self.skipWaiting())));
 self.addEventListener('activate',event=>event.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(key=>key.startsWith('musicplus-')&&key!==CACHE).map(key=>caches.delete(key)))).then(()=>self.clients.claim())));
 self.addEventListener('fetch',event=>{

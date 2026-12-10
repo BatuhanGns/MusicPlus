@@ -4,7 +4,7 @@
 
 **MusicPlus** is an open-source, self-hosted Spotify listening analytics, personalized music discovery, playback control, and playlist manager. It is designed to run cleanly for a single user or multiple users.
 
-**Version:** `v1.0.0` · **License:** `AGPL-3.0-only`
+**Version:** `v1.1.0` · **License:** `AGPL-3.0-only`
 
 ## What Is MusicPlus?
 
@@ -139,4 +139,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for bug reports, Pull Request guidelines,
 
 Licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**. See [LICENSE](LICENSE) for details.
 
-The application version (`v1.0.0`) is managed centrally in `package.json` (`version` field) and exposed to the UI via `/api/me` and `/api/health`.
+The application version (`v1.1.0`) is managed centrally in `package.json` (`version` field) and exposed to the UI via `/api/me` and `/api/health`.
